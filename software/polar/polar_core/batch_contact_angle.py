@@ -158,7 +158,7 @@ def choose_images(candidates: list[dict], step_mm: float) -> list[dict]:
 
 def run_batch(folder: Path, output: Path, volume: float, step_mm: float=.2,
               *, spacing=59.5, mm_per_pixel=6.35/909.85, z_ref=123.5, h_ref=111.7,
-              roi=None, min_area=12, max_area=600) -> dict:
+              roi=None, min_area=3, max_area=600) -> dict:
     if not folder.is_dir():
         raise ValueError(f'Not an image folder: {folder}')
     if not math.isfinite(volume) or volume<=0 or not math.isfinite(step_mm) or step_mm<=0:
@@ -226,7 +226,7 @@ def main():
     parser.add_argument('--z-ref',type=float,default=123.5)
     parser.add_argument('--h-ref',type=positive,default=111.7)
     parser.add_argument('--roi',type=int,nargs=4)
-    parser.add_argument('--min-spot-area',type=positive,default=12)
+    parser.add_argument('--min-spot-area',type=positive,default=3)
     parser.add_argument('--max-spot-area',type=positive,default=600)
     parser.add_argument('--json-only',action='store_true',help='Skip Excel export; useful for external report builders.')
     args=parser.parse_args()

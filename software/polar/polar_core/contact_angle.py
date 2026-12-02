@@ -118,12 +118,59 @@ def ring_warnings(axis_ratio: float) -> list[str]:
     return []
 
 
+def _smaller_nested_ring(points: np.ndarray, outer: dict) -> bool:
+    """Conservative geometric evidence only; never invent missing endpoints."""
+    if len(points) < 5:
+        return False
+    (cx, cy), diam, angle = cv2.fitEllipse(points.astype(np.float32))
+    diam = np.array(diam)
+    outer_diam = np.array(outer['ellipse_diameters_px'])
+    center = np.array([cx, cy])
+    outer_center = np.array([outer['center_x_px'], outer['center_y_px']])
+    if min(diam) < 12 or not np.all(diam < .75*outer_diam):
+        return False
+    if np.linalg.norm(center-outer_center) > .25*min(outer_diam)/2:
+        return False
+    phi = math.radians(angle)
+    rotation = np.array([[math.cos(phi), -math.sin(phi)],
+                         [math.sin(phi), math.cos(phi)]])
+    uv = ((points-center) @ rotation)/(diam/2)
+    return bool(np.max(np.abs(np.linalg.norm(uv, axis=1)-1)) < .12)
+
+
+def _has_unresolved_inner_ring(gray: np.ndarray, outer: dict, offset: np.ndarray,
+                              partial_rings: list[np.ndarray]) -> bool:
+    if any(_smaller_nested_ring(p, outer) for p in partial_rings):
+        return True
+    # Defocus can merge the inner spots into a continuous annulus. Its dark
+    # enclosed hole is evidence to request review, never an LED measurement.
+    cx = outer['center_x_px']-offset[0]
+    cy = outer['center_y_px']-offset[1]
+    radius = .65*max(outer['ellipse_diameters_px'])
+    x0, y0 = max(0, int(cx-radius)), max(0, int(cy-radius))
+    x1, y1 = min(gray.shape[1], int(cx+radius)+1), min(gray.shape[0], int(cy+radius)+1)
+    crop = gray[y0:y1, x0:x1]
+    for threshold in np.arange(.20, .96, .05):
+        contours, hierarchy = cv2.findContours((crop > threshold).astype(np.uint8),
+                                               cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        if hierarchy is None:
+            continue
+        for contour, links in zip(contours, hierarchy[0]):
+            if links[3] < 0 or len(contour) < 16 or cv2.contourArea(contour) < 60:
+                continue
+            points = contour[:, 0, :] + np.array([x0, y0]) + offset
+            if _smaller_nested_ring(points, outer):
+                return True
+    return False
+
+
 def detect_leds(gray: np.ndarray, pairs: int = 12,
                 roi: tuple[int, int, int, int] | None = None,
-                min_area: float = 12, max_area: float = 600) -> tuple[np.ndarray, dict]:
+                min_area: float = 3, max_area: float = 600) -> tuple[np.ndarray, dict]:
     """Segment distinct highlights at multiple thresholds and find a full ring.
 
-    No missing spot is synthesized. Multiple distinct valid rings are rejected.
+    No missing spot is synthesized. Select the innermost near-concentric ring;
+    reject separate centers or evidence of an unresolved smaller inner ring.
     The ellipse locates/validates spots only; it never replaces measured distances.
     """
     offset = np.zeros(2)
@@ -134,8 +181,9 @@ def detect_leds(gray: np.ndarray, pairs: int = 12,
         gray = gray[y:y+h, x:x+w]
         offset = np.array([x, y])
     candidates = []
+    partial_rings = []
     target = pairs * 2
-    for threshold in [.65, .72, .80, .86, .91, .95]:
+    for threshold in [.30, .34, .38, .42, .48, .56, .65, .72, .80, .86, .91, .95]:
         _, _, stats, centroids = cv2.connectedComponentsWithStats((gray > threshold).astype(np.uint8))
         width, height, area = stats[:, 2], stats[:, 3], stats[:, 4]
         fill = area / np.maximum(width * height, 1)
@@ -151,23 +199,37 @@ def detect_leds(gray: np.ndarray, pairs: int = 12,
         # Sparse neighborhood graph avoids a quadratic matrix on textured images.
         tree = cKDTree(xy)
         # Wider neighborhoods also connect spots along an ellipse's long axis.
-        edges = tree.query_pairs(4 * float(np.max(diam)), output_type='ndarray')
+        edges = tree.query_pairs(6 * float(np.max(diam)), output_type='ndarray')
         if len(edges) == 0:
             continue
         distance = np.linalg.norm(xy[edges[:, 0]] - xy[edges[:, 1]], axis=1)
         scale = np.sqrt(diam[edges[:, 0]] * diam[edges[:, 1]])
         seen = set()
-        for factor in [2, 2.5, 3, 3.5, 4]:
+        for factor in [2, 2.5, 3, 3.5, 4, 5, 6]:
             e = edges[distance < factor * scale]
             graph = csr_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(xy), len(xy)))
             n, labels = connected_components(graph, directed=False)
             counts = np.bincount(labels)
-            for label in np.flatnonzero(counts == target):
+            for label in np.flatnonzero((counts >= max(6, target-6)) & (counts <= target)):
                 idx = tuple(np.flatnonzero(labels == label))
                 if idx in seen:
                     continue
                 seen.add(idx)
                 if np.max(area[list(idx)]) / np.min(area[list(idx)]) > 3:
+                    continue
+                if len(idx) != target:
+                    pts = xy[list(idx)] + offset
+                    (pcx, pcy), (pd1, pd2), pa = cv2.fitEllipse(pts.astype(np.float32))
+                    if min(pd1, pd2) > 0:
+                        phi = math.radians(pa)
+                        rot = np.array([[math.cos(phi), -math.sin(phi)], [math.sin(phi), math.cos(phi)]])
+                        uv = ((pts-[pcx, pcy]) @ rot)/[pd1/2, pd2/2]
+                        phase = np.sort(np.mod(np.arctan2(uv[:, 1], uv[:, 0]), 2*np.pi))
+                        gaps = np.diff(np.r_[phase, phase[0]+2*np.pi])/(2*np.pi/target)
+                        if (np.max(np.abs(np.linalg.norm(uv, axis=1)-1)) < .08
+                                and np.all(np.abs(gaps-np.rint(gaps)) < .35)
+                                and np.all((gaps > .65) & (gaps < 3.35))):
+                            partial_rings.append(pts)
                     continue
                 try:
                     spots, quality = ring_geometry(xy[list(idx)] + offset)
@@ -178,16 +240,34 @@ def detect_leds(gray: np.ndarray, pairs: int = 12,
     if not candidates:
         raise ValueError(f"Could not confidently detect all {target} LED spots. Check focus/exposure, "
                          "or specify --roi / --min-spot-area / --max-spot-area. No angle was estimated.")
-    candidates.sort(key=lambda c: c[1]['score'])
-    spots, quality = candidates[0]
-    center = np.array([quality['center_x_px'], quality['center_y_px']])
-    radius = min(quality['ellipse_diameters_px']) / 2
-    for other, q in candidates[1:]:
-        other_center = np.array([q['center_x_px'], q['center_y_px']])
-        if np.linalg.norm(center - other_center) > .2 * radius or abs(
-                np.mean(q['ellipse_diameters_px']) / np.mean(quality['ellipse_diameters_px']) - 1) > .2:
-            raise ValueError("Multiple LED rings detected; select one using --roi x y width height.")
-    quality['valid_threshold_detections'] = len(candidates)
+    # Separate threshold variants from physically distinct rings. For nested,
+    # near-concentric reflections, the measurement target is the innermost ring.
+    candidates.sort(key=lambda c: np.prod(c[1]['ellipse_diameters_px']))
+    smallest = candidates[0][1]
+    inner_center = np.array([smallest['center_x_px'], smallest['center_y_px']])
+    inner_size = np.array(smallest['ellipse_diameters_px'])
+    same_ring = []
+    outer_count = 0
+    for points, q in candidates:
+        center = np.array([q['center_x_px'], q['center_y_px']])
+        size = np.array(q['ellipse_diameters_px'])
+        if np.linalg.norm(center-inner_center) > .25 * min(size)/2:
+            raise ValueError("Multiple LED rings detected at different centers; select one using --roi x y width height.")
+        if np.all(np.abs(size/inner_size-1) <= .2):
+            same_ring.append((points, q))
+        elif np.all(size > 1.2*inner_size):
+            outer_count += 1
+        else:
+            raise ValueError("Multiple LED rings have ambiguous overlapping geometry; select one using --roi x y width height.")
+    spots, quality = min(same_ring, key=lambda c: c[1]['score'])
+    quality['valid_threshold_detections'] = len(same_ring)
+    quality['outer_threshold_detections_ignored'] = outer_count
+    quality['ring_selection'] = 'innermost_complete_concentric_ring'
+    quality['detector_version'] = 'inner-ring-1'
+    if _has_unresolved_inner_ring(gray, quality, offset, partial_rings):
+        raise ValueError('A smaller inner ring is visible but its complete LED spots could not be resolved. '
+                         'Review another focus height or mark the inner LED pairs manually; outer ring not used.')
+
     return spots, quality
 
 
@@ -239,7 +319,7 @@ def solve_pair(r: float, L: float, H_sub: float, volume: float) -> dict:
 def analyze(path: Path, *, volume: float, zg: float | None = None,
             z_ref: float = 123.5, h_ref: float = 111.7, spacing: float = 59.5,
             mm_per_pixel: float = 6.35 / 909.85, pairs: int = 12,
-            roi=None, min_area: float = 12, max_area: float = 600) -> tuple[dict, np.ndarray]:
+            roi=None, min_area: float = 3, max_area: float = 600) -> tuple[dict, np.ndarray]:
     if pairs < 3:
         raise ValueError("At least three opposite pairs are required for ring detection.")
     if not all(math.isfinite(x) for x in [z_ref, h_ref]):
@@ -321,7 +401,7 @@ def main() -> None:
     parser.add_argument('--mm-per-pixel', type=positive, default=6.35/909.85)
     parser.add_argument('--pairs', type=int, default=12)
     parser.add_argument('--roi', type=int, nargs=4, metavar=('X','Y','WIDTH','HEIGHT'))
-    parser.add_argument('--min-spot-area', type=positive, default=12, help='Original-image pixels; default 12.')
+    parser.add_argument('--min-spot-area', type=positive, default=3, help='Original-image pixels; default 3.')
     parser.add_argument('--max-spot-area', type=positive, default=600, help='Original-image pixels; default 600.')
     parser.add_argument('--out', type=Path, default=Path('contact_angle_results'))
     args = parser.parse_args()
